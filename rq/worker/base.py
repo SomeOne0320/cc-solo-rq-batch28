@@ -130,6 +130,10 @@ class BaseWorker:
     exponential_backoff_factor = 2.0
     # Max Wait time (in seconds) after which exponential_backoff_factor won't be applicable.
     max_connection_wait_time = 60.0
+    # How often (in seconds) a worker re-checks whether its queues got paused or
+    # resumed while waiting for jobs. Bounds how long a worker already blocked on
+    # dequeue can keep fetching from a queue that was paused in the meantime.
+    paused_queue_check_interval: float = 1.0
 
     def __init__(
         self,
@@ -1162,6 +1166,7 @@ class BaseWorker:
         connection_wait_time = 1.0
         idle_since = now()
         idle_time_left = max_idle_time
+        waiting_for_resume = False
         while True:
             try:
                 self.heartbeat()
@@ -1172,12 +1177,38 @@ class BaseWorker:
                 if timeout is not None and idle_time_left is not None:
                     timeout = min(timeout, idle_time_left)
 
+                # Paused queues are skipped: they keep their jobs (in order) and
+                # producers can still enqueue, but workers must not fetch from them.
+                active_queues = self.queue_class.get_unpaused_queues(self._ordered_queues, self.connection)
+                if not active_queues:
+                    if timeout is None:
+                        # Burst mode: no runnable queue left, nothing to do.
+                        break
+                    if not waiting_for_resume:
+                        self.log.info('Worker %s: all queues paused, waiting for a queue to resume', self.name)
+                        waiting_for_resume = True
+                    # Keep heartbeating while waiting, without busy looping.
+                    time.sleep(self.paused_queue_check_interval)
+                    if max_idle_time is not None:
+                        idle_for = (now() - idle_since).total_seconds()
+                        idle_time_left = math.ceil(max_idle_time - idle_for)
+                        if idle_time_left <= 0:
+                            break
+                    continue
+                waiting_for_resume = False
+
+                block_timeout = timeout
+                if block_timeout is not None:
+                    # Re-check for paused/resumed queues at least every
+                    # `paused_queue_check_interval` seconds while blocking.
+                    block_timeout = max(1, math.ceil(min(block_timeout, self.paused_queue_check_interval)))
+
                 self.log.debug(
-                    'Worker %s: dequeueing jobs on queues %s and timeout %s', self.name, green(qnames), timeout
+                    'Worker %s: dequeueing jobs on queues %s and timeout %s', self.name, green(qnames), block_timeout
                 )
                 result = self.queue_class.dequeue_any(
-                    self._ordered_queues,
-                    timeout,
+                    active_queues,
+                    block_timeout,
                     connection=self.connection,
                     job_class=self.job_class,
                     serializer=self.serializer,

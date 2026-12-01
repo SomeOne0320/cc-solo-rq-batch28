@@ -28,7 +28,7 @@ from rq.serializers import JSONSerializer
 from rq.suspension import resume, suspend
 from rq.utils import as_text, now
 from rq.version import VERSION
-from rq.worker import HerokuWorker, RandomWorker, RoundRobinWorker, WorkerStatus
+from rq.worker import DequeueStrategy, HerokuWorker, RandomWorker, RoundRobinWorker, WorkerStatus
 from tests import RQTestCase, find_empty_redis_database, min_redis_version, slow
 from tests.fixtures import (
     CustomJob,
@@ -44,12 +44,16 @@ from tests.fixtures import (
     long_running_job,
     modify_self,
     modify_self_and_error,
+    pause_own_queue,
+    pause_then_enqueue,
     raise_exc_mock,
     resume_worker,
+    rpush,
     run_dummy_heroku_worker,
     save_key_ttl,
     say_hello,
     say_pid,
+    watch_heartbeat_and_resume,
 )
 
 
@@ -1629,6 +1633,171 @@ class TestWorker(RQTestCase):
         worker = CustomWorker(CustomQueue('foo', connection=self.connection))
         assert worker.job_class is CustomJob
         assert worker.queue_class is CustomQueue
+
+
+class TestWorkerQueuePause(RQTestCase):
+    """Workers skip paused queues when dequeueing."""
+
+    def test_burst_worker_skips_paused_queue(self):
+        """A worker sharing two queues drains the active one and leaves the paused one intact"""
+        fooq, barq = Queue('foo', connection=self.connection), Queue('bar', connection=self.connection)
+        fooq.enqueue(say_hello)
+        barq.enqueue(say_hello)
+        barq.pause()
+
+        w = Worker([fooq, barq], connection=self.connection)
+        self.assertTrue(w.work(burst=True))
+        self.assertEqual(fooq.count, 0)
+        self.assertEqual(barq.count, 1)
+
+        barq.resume()
+        self.assertTrue(w.work(burst=True))
+        self.assertEqual(barq.count, 0)
+
+    def test_burst_worker_with_all_queues_paused(self):
+        """Burst mode returns right away when every queue is paused"""
+        q = Queue(connection=self.connection)
+        q.enqueue(say_hello)
+        q.pause()
+
+        w = Worker([q], connection=self.connection)
+        self.assertFalse(w.work(burst=True))
+        self.assertEqual(q.count, 1)
+
+    def test_pause_and_resume_overlap(self):
+        """Interleaved pauses and resumes on queues shared by one worker"""
+        q1, q2 = Queue('q1', connection=self.connection), Queue('q2', connection=self.connection)
+        w = Worker([q1, q2], connection=self.connection)
+        job1 = q1.enqueue(say_hello)
+        job2 = q2.enqueue(say_hello)
+
+        q1.pause()
+        q2.pause()
+        self.assertFalse(w.work(burst=True))
+
+        q1.resume()
+        self.assertTrue(w.work(burst=True))
+        self.assertEqual(job1.get_status(), JobStatus.FINISHED)
+        self.assertEqual(q2.count, 1)
+
+        # Re-pause the first queue while resuming the second one
+        q1.pause()
+        job3 = q1.enqueue(say_hello)
+        q2.resume()
+        self.assertTrue(w.work(burst=True))
+        self.assertEqual(job2.get_status(), JobStatus.FINISHED)
+        self.assertEqual(q1.count, 1)
+
+        q1.resume()
+        self.assertTrue(w.work(burst=True))
+        self.assertEqual(job3.get_status(), JobStatus.FINISHED)
+
+    def test_queue_pause_is_independent_of_global_suspension(self):
+        """Queue pausing keeps working alongside the global suspend/resume"""
+        q = Queue(connection=self.connection)
+        q.enqueue(say_hello)
+        w = Worker([q], connection=self.connection)
+
+        suspend(self.connection)
+        q.pause()
+        self.assertFalse(w.work(burst=True))
+
+        # Lifting the global suspension does not lift the queue pause
+        resume(self.connection)
+        self.assertFalse(w.work(burst=True))
+        self.assertEqual(q.count, 1)
+
+        q.resume()
+        self.assertTrue(w.work(burst=True))
+        self.assertEqual(q.count, 0)
+
+    def test_dequeue_strategy_applies_to_unpaused_queues(self):
+        """The round robin strategy keeps rotating over the queues left unpaused"""
+        q1, q2, q3 = (Queue(f'q{i}', connection=self.connection) for i in range(1, 4))
+        q2.pause()
+        connection_kwargs = get_connection_kwargs(self.connection)
+        for q in (q1, q2, q3):
+            for _ in range(2):
+                q.enqueue(rpush, args=('execution-order', q.name, connection_kwargs))
+
+        w = Worker([q1, q2, q3], connection=self.connection)
+        w.work(burst=True, dequeue_strategy=DequeueStrategy.ROUND_ROBIN)
+
+        self.assertEqual(q1.count, 0)
+        self.assertEqual(q3.count, 0)
+        self.assertEqual(q2.count, 2)
+        order = [as_text(value) for value in self.connection.lrange('execution-order', 0, -1)]
+        self.assertEqual(order, ['q1', 'q3', 'q1', 'q3'])
+
+    def test_job_finishes_when_its_queue_is_paused_mid_flight(self):
+        """A job already picked up completes normally even if its queue gets paused meanwhile"""
+        q = Queue(connection=self.connection)
+        first = q.enqueue(pause_own_queue)
+        second = q.enqueue(say_hello)
+
+        w = Worker([q], connection=self.connection)
+        self.assertTrue(w.work(burst=True))
+
+        self.assertEqual(first.get_status(), JobStatus.FINISHED)
+        self.assertEqual(second.get_status(), JobStatus.QUEUED)
+        self.assertEqual(q.count, 1)
+
+    def test_max_idle_time_with_all_queues_paused(self):
+        """max_idle_time is still honored while waiting on paused queues"""
+        q = Queue(connection=self.connection)
+        q.enqueue(say_hello)
+        q.pause()
+
+        w = Worker([q], connection=self.connection)
+        right_now = now()
+        self.assertFalse(w.work(max_idle_time=2))
+        self.assertLess((now() - right_now).total_seconds(), 6)
+        self.assertEqual(q.count, 1)
+
+    def test_waiting_worker_does_not_fetch_from_newly_paused_queue(self):
+        """A worker already blocking on dequeue must not fetch jobs enqueued to a
+        queue that was paused after it started waiting, but keeps serving others"""
+        q1, q2 = Queue('q1', connection=self.connection), Queue('q2', connection=self.connection)
+        w = Worker([q1, q2], connection=self.connection)
+
+        p = Process(
+            target=pause_then_enqueue,
+            args=(get_connection_kwargs(self.connection), 'q2', 'q1', 'paused-job', 'active-job'),
+        )
+        p.start()
+        w.work(max_jobs=1)  # quits after fetching the job from the active queue
+        p.join()
+
+        # The job enqueued to the paused queue was never fetched...
+        self.assertEqual(q2.count, 1)
+        self.assertEqual(q2.get_job_ids(), ['paused-job'])
+        # ...while the active queue was served
+        self.assertEqual(q1.count, 0)
+        self.assertEqual(Job.fetch('active-job', connection=self.connection).get_status(), JobStatus.FINISHED)
+
+        # Once resumed, the held job is processed
+        q2.resume()
+        self.assertTrue(w.work(burst=True))
+        self.assertEqual(Job.fetch('paused-job', connection=self.connection).get_status(), JobStatus.FINISHED)
+
+    def test_worker_with_only_paused_queues_waits_for_resume(self):
+        """A worker whose queues are all paused keeps heartbeating instead of
+        busy looping, and picks up work once a queue is resumed"""
+        q = Queue('paused-only', connection=self.connection)
+        job = q.enqueue(say_hello)
+        q.pause()
+
+        w = Worker([q], connection=self.connection)
+        p = Process(
+            target=watch_heartbeat_and_resume,
+            args=(get_connection_kwargs(self.connection), q.name, w.name, 'heartbeat-advanced'),
+        )
+        p.start()
+        w.work(max_jobs=1)  # quits once the queue is resumed and the job is done
+        p.join()
+
+        self.assertEqual(self.connection.get('heartbeat-advanced'), b'1')
+        self.assertEqual(job.get_status(), JobStatus.FINISHED)
 
 
 def wait_and_kill_work_horse(pid, time_to_wait=0.0):

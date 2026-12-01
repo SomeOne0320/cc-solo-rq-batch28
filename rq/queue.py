@@ -296,6 +296,59 @@ class Queue:
         """Deletes the maintenance lock after registries have been cleaned"""
         self.connection.delete(self.registry_cleaning_key)
 
+    @property
+    def paused_key(self):
+        """Redis key marking this queue as paused for dequeueing."""
+        return f'{self._key}:paused'
+
+    def pause(self, ttl: int | None = None):
+        """Pauses dequeueing of new jobs from this queue.
+
+        Workers listening on this queue will stop fetching new jobs from it
+        (within about a second) while continuing to serve their other queues.
+        The queue's order is preserved, producers can keep enqueueing and jobs
+        already picked up by a worker finish as usual.
+
+        Args:
+            ttl (Optional[int], optional): Number of seconds after which the pause
+                lifts itself automatically. `None` (default) pauses until `resume()`
+                is called. A TTL of 0 or less lifts any pause right away.
+        """
+        if ttl is not None and ttl <= 0:
+            self.resume()
+            return
+        self.connection.set(self.paused_key, 1, ex=ttl)
+
+    def resume(self):
+        """Lifts a pause previously set with `pause()`, making this queue
+        eligible for dequeueing again."""
+        self.connection.delete(self.paused_key)
+
+    def is_paused(self) -> bool:
+        """Returns whether dequeueing from this queue is currently paused."""
+        return bool(self.connection.exists(self.paused_key))
+
+    @classmethod
+    def get_unpaused_queues(cls, queues: Iterable[Queue], connection: Redis) -> list[Queue]:
+        """Returns the queues that are not paused, preserving their order.
+        Uses a single pipelined round trip to check all queues.
+
+        Args:
+            queues (Iterable[Queue]): The queues to check.
+            connection (Redis): The Redis connection to use.
+
+        Returns:
+            queues (List[Queue]): The queues that are not paused.
+        """
+        queues = list(queues)
+        if not queues:
+            return []
+        with connection.pipeline() as pipeline:
+            for queue in queues:
+                pipeline.exists(queue.paused_key)
+            paused = pipeline.execute()
+        return [queue for queue, is_paused in zip(queues, paused) if not is_paused]
+
     def empty(self):
         """Removes all messages on the queue.
         This is currently being done using a Lua script,
@@ -341,6 +394,7 @@ class Queue:
         with self.connection.pipeline() as pipeline:
             pipeline.srem(self.redis_queues_keys, self._key)
             pipeline.delete(self._key)
+            pipeline.delete(self.paused_key)
             pipeline.execute()
 
     def is_empty(self) -> bool:

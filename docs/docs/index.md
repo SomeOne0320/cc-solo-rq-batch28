@@ -651,6 +651,33 @@ rq resume
 ```
 
 
+## Pausing and Resuming Individual Queues
+
+Sometimes you only want to stop workers from picking up new jobs from one
+specific queue — for example a temporary migration queue that is misbehaving —
+while they keep working on their other queues. Instead of suspending all work,
+pause just that queue:
+
+```python
+queue.pause()
+
+# Pause for a specific duration (in seconds), after which the queue
+# automatically resumes.
+queue.pause(ttl=300)
+
+# Check whether a queue is paused.
+queue.is_paused()
+
+# Resume dequeueing from the queue.
+queue.resume()
+```
+
+While a queue is paused, its jobs stay in order, producers can keep enqueueing
+to it, and jobs a worker already picked up finish as usual. Workers listening
+on multiple queues simply skip the paused one; a worker whose queues are all
+paused waits (without busy looping) until one of them resumes.
+
+
 ## Considerations for jobs
 
 Technically, you can put any Python function call on a queue, but that does not

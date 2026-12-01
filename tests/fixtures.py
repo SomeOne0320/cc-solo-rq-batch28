@@ -310,6 +310,49 @@ def resume_worker(connection_kwargs: dict, interval: float = 1):
     resume(Redis(**connection_kwargs))
 
 
+def pause_own_queue():
+    """Pauses the queue the currently executing job belongs to."""
+    job = get_current_job()
+    Queue(job.origin, connection=job.connection).pause()
+
+
+def pause_then_enqueue(
+    connection_kwargs: dict,
+    paused_queue_name: str,
+    active_queue_name: str,
+    paused_job_id: str,
+    active_job_id: str,
+):
+    """Pauses a queue, then enqueues one job to it and one to an active queue.
+
+    Used to verify that a worker already waiting on dequeue stops fetching from
+    a queue that gets paused, while still serving its other queues.
+    """
+    redis = Redis(**connection_kwargs)
+    paused_queue = Queue(paused_queue_name, connection=redis)
+    active_queue = Queue(active_queue_name, connection=redis)
+    time.sleep(0.5)  # let the worker start waiting first
+    paused_queue.pause()
+    time.sleep(1.5)  # give the worker time to notice the pause
+    paused_queue.enqueue(say_hello, job_id=paused_job_id)
+    time.sleep(0.2)
+    active_queue.enqueue(say_hello, job_id=active_job_id)
+
+
+def watch_heartbeat_and_resume(connection_kwargs: dict, queue_name: str, worker_name: str, result_key: str):
+    """Records whether a worker stuck on paused queues keeps heartbeating, then
+    resumes the queue. Stores '1' (heartbeat advanced) or '0' in `result_key`."""
+    redis = Redis(**connection_kwargs)
+    queue = Queue(queue_name, connection=redis)
+    worker_key = Worker.redis_worker_namespace_prefix + worker_name
+    time.sleep(1.0)
+    first = redis.hget(worker_key, 'last_heartbeat')
+    time.sleep(1.2)
+    second = redis.hget(worker_key, 'last_heartbeat')
+    redis.set(result_key, 1 if first and second and first != second else 0)
+    queue.resume()
+
+
 class Serializer:
     def loads(self):
         pass

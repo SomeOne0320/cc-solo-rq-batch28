@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -914,6 +915,75 @@ class TestQueue(RQTestCase):
         job = Job.fetch(job.id, connection=self.connection)
         self.assertEqual(job.retries_left, 3)
         self.assertEqual(job.retry_intervals, [5])
+
+
+class TestQueuePause(RQTestCase):
+    def test_pause_and_resume(self):
+        """Queue.pause() marks the queue paused until Queue.resume() is called"""
+        queue = Queue(connection=self.connection)
+        self.assertFalse(queue.is_paused())
+
+        queue.pause()
+        self.assertTrue(queue.is_paused())
+
+        queue.resume()
+        self.assertFalse(queue.is_paused())
+
+    def test_pause_with_ttl_resumes_automatically(self):
+        """Queue.pause(ttl) lifts the pause once the TTL expires"""
+        queue = Queue(connection=self.connection)
+        queue.pause(ttl=1)
+        self.assertTrue(queue.is_paused())
+        self.assertLessEqual(self.connection.ttl(queue.paused_key), 1)
+
+        time.sleep(1.1)
+        self.assertFalse(queue.is_paused())
+
+    def test_pause_with_non_positive_ttl_is_a_noop(self):
+        """Queue.pause(ttl=0) lifts any pause right away"""
+        queue = Queue(connection=self.connection)
+        queue.pause()
+        queue.pause(ttl=0)
+        self.assertFalse(queue.is_paused())
+
+    def test_paused_queue_still_accepts_jobs_and_keeps_order(self):
+        """Enqueueing keeps working while paused and the queue order is preserved"""
+        queue = Queue(connection=self.connection)
+        first = queue.enqueue(say_hello)
+        queue.pause()
+        second = queue.enqueue(say_hello)
+        third = queue.enqueue(say_hello)
+
+        self.assertEqual(queue.count, 3)
+        self.assertEqual(queue.get_job_ids(), [first.id, second.id, third.id])
+
+    def test_get_unpaused_queues(self):
+        """Queue.get_unpaused_queues() filters out paused queues, preserving order"""
+        foo = Queue('foo', connection=self.connection)
+        bar = Queue('bar', connection=self.connection)
+        baz = Queue('baz', connection=self.connection)
+
+        queues = [foo, bar, baz]
+        self.assertEqual(Queue.get_unpaused_queues(queues, self.connection), queues)
+        self.assertEqual(Queue.get_unpaused_queues([], self.connection), [])
+
+        bar.pause()
+        self.assertEqual(Queue.get_unpaused_queues(queues, self.connection), [foo, baz])
+
+        foo.pause()
+        self.assertEqual(Queue.get_unpaused_queues(queues, self.connection), [baz])
+
+        baz.pause()
+        self.assertEqual(Queue.get_unpaused_queues(queues, self.connection), [])
+
+    def test_delete_removes_paused_key(self):
+        """Queue.delete() also removes the paused marker"""
+        queue = Queue(connection=self.connection)
+        queue.pause()
+        self.assertTrue(self.connection.exists(queue.paused_key))
+
+        queue.delete()
+        self.assertFalse(self.connection.exists(queue.paused_key))
 
 
 class TestUniqueJob(RQTestCase):
