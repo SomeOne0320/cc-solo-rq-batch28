@@ -1,3 +1,8 @@
+### Unreleased
+
+New Features:
+* Jobs can now declare `required_capabilities` when enqueued (e.g. `queue.enqueue(func, required_capabilities=['printer'])`), and workers can advertise their own `capabilities` (`Worker(queues, capabilities=['printer'])` or `rq worker --capability printer`). Ineligible workers skip such jobs without removing them from the queue, later eligible jobs are not blocked by an unmatchable head, and every handover is performed atomically by Redis.
+
 ### RQ 3.0 (2026-10-28)
 
 New Features:

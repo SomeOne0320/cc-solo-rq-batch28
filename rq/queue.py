@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import sys
+import time
 import uuid
 import warnings
 from collections import defaultdict, namedtuple
@@ -26,7 +28,7 @@ if TYPE_CHECKING:
     from .job import Retry
 
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
-from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
+from .defaults import CAPABILITY_DEQUEUE_POLL_INTERVAL, DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
 from .exceptions import DequeueTimeout, NoSuchJobError
 from .intermediate_queue import IntermediateQueue
@@ -35,7 +37,12 @@ from .job_lifecycle import format_exc_info, record_job_failure
 from .logutils import blue, green
 from .rate_limit import RateLimit, RateLimitRegistry
 from .repeat import Repeat
-from .scripts import save_unique_job, schedule_unique_job
+from .scripts import (
+    dequeue_eligible_job,
+    restore_and_dequeue_eligible_job,
+    save_unique_job,
+    schedule_unique_job,
+)
 from .serializers import Serializer, resolve_serializer
 from .types import FunctionReferenceType, JobDependencyType
 from .utils import as_text, backend_class, compact, get_version, import_attribute, now, parse_timeout
@@ -66,6 +73,7 @@ class EnqueueData(
             'on_stopped',
             'repeat',
             'webhooks',
+            'required_capabilities',
         ],
     )
 ):
@@ -100,6 +108,7 @@ class EnqueueArgs(NamedTuple):
     args: tuple | list | None
     kwargs: dict | None
     webhooks: Sequence[Webhook] | None
+    required_capabilities: Sequence[str] | None
 
 
 @total_ordering
@@ -578,6 +587,7 @@ class Queue:
         webhooks: Sequence[Webhook] | None = None,
         group_id: str | None = None,
         rate_limit: RateLimit | None = None,
+        required_capabilities: Sequence[str] | None = None,
     ) -> Job:
         """Creates a job based on parameters given
 
@@ -605,6 +615,8 @@ class Queue:
             webhooks (Optional[Sequence[Webhook]], optional): Webhooks to send on matching terminal job statuses.
                 Defaults to None.
             group_id (Optional[str], optional): A group ID that the job is being added to. Defaults to None.
+            required_capabilities (Optional[Sequence[str]], optional): Capabilities a worker must advertise to
+                dequeue this job. Every listed capability is required. Defaults to None (no requirements).
 
         Raises:
             ValueError: If the timeout is 0
@@ -648,6 +660,7 @@ class Queue:
             on_stopped=on_stopped,
             webhooks=webhooks,
             group_id=group_id,
+            required_capabilities=required_capabilities,
         )
 
         if retry:
@@ -752,6 +765,7 @@ class Queue:
         pipeline: Pipeline | None = None,
         unique: bool = False,
         webhooks: Sequence[Webhook] | None = None,
+        required_capabilities: Sequence[str] | None = None,
     ) -> Job:
         """Creates a job to represent the delayed function call and enqueues it.
 
@@ -784,6 +798,8 @@ class Queue:
                 Defaults to False.
             webhooks (Optional[Sequence[Webhook]], optional): Webhooks to send on matching terminal job statuses.
                 Defaults to None.
+            required_capabilities (Optional[Sequence[str]], optional): Capabilities a worker must advertise to
+                dequeue this job. Every listed capability is required. Defaults to None (no requirements).
 
         Returns:
             Job: The enqueued Job
@@ -811,6 +827,7 @@ class Queue:
             on_stopped=on_stopped,
             rate_limit=rate_limit,
             webhooks=webhooks,
+            required_capabilities=required_capabilities,
         )
         return self.enqueue_job(job, pipeline=pipeline, at_front=at_front, unique=unique)
 
@@ -834,6 +851,7 @@ class Queue:
         on_stopped: Callback | Callable | None = None,
         repeat: Repeat | None = None,
         webhooks: Sequence[Webhook] | None = None,
+        required_capabilities: Sequence[str] | None = None,
     ) -> EnqueueData:
         """Need this till support dropped for python_version < 3.7, where defaults can be specified for named tuples
         And can keep this logic within EnqueueData
@@ -861,6 +879,8 @@ class Queue:
             repeat (Optional[Repeat], optional): Repeat object. Defaults to None.
             webhooks (Optional[Sequence[Webhook]], optional): Webhooks to send on matching terminal job statuses.
                 Defaults to None.
+            required_capabilities (Optional[Sequence[str]], optional): Capabilities a worker must advertise to
+                dequeue this job. Every listed capability is required. Defaults to None (no requirements).
 
         Returns:
             EnqueueData: The EnqueueData
@@ -884,6 +904,7 @@ class Queue:
             on_stopped,
             repeat,
             webhooks,
+            required_capabilities,
         )
 
     def enqueue_many(
@@ -925,6 +946,7 @@ class Queue:
                 'webhooks': job_data.webhooks,
                 'group_id': group_id,
                 'repeat': job_data.repeat,
+                'required_capabilities': job_data.required_capabilities,
             }
 
         # Partition in one pass so that job_datas can be a one-shot iterable.
@@ -1048,6 +1070,7 @@ class Queue:
         on_stopped = kwargs.pop('on_stopped', None)
         rate_limit = kwargs.pop('rate_limit', None)
         webhooks = kwargs.pop('webhooks', None)
+        required_capabilities = kwargs.pop('required_capabilities', None)
         pipeline = kwargs.pop('pipeline', None)
         unique = kwargs.pop('unique', False)
 
@@ -1078,6 +1101,7 @@ class Queue:
             args,
             kwargs,
             webhooks,
+            required_capabilities,
         )
 
     def enqueue(self, f: FunctionReferenceType, *args, **kwargs) -> Job:
@@ -1114,6 +1138,7 @@ class Queue:
             args,
             kwargs,
             webhooks,
+            required_capabilities,
         ) = Queue.parse_args(f, *args, **kwargs)
 
         return self.enqueue_call(
@@ -1138,6 +1163,7 @@ class Queue:
             webhooks=webhooks,
             pipeline=pipeline,
             unique=unique,
+            required_capabilities=required_capabilities,
         )
 
     def enqueue_at(self, datetime: datetime, f, *args, **kwargs):
@@ -1172,6 +1198,7 @@ class Queue:
             args,
             kwargs,
             webhooks,
+            required_capabilities,
         ) = Queue.parse_args(f, *args, **kwargs)
         job = self.create_job(
             f,
@@ -1193,6 +1220,7 @@ class Queue:
             on_stopped=on_stopped,
             rate_limit=rate_limit,
             webhooks=webhooks,
+            required_capabilities=required_capabilities,
         )
         if at_front:
             job.enqueue_at_front = True
@@ -1753,6 +1781,7 @@ class Queue:
         job_class: type[Job] | None = None,
         serializer: Serializer | str | None = None,
         death_penalty_class: type[BaseDeathPenalty] | None = None,
+        capabilities: Sequence[str] | None = None,
     ) -> tuple[Job, Queue] | None:
         """Class method returning the job_class instance at the front of the given
         set of Queues, where the order of the queues is important.
@@ -1762,6 +1791,14 @@ class Queue:
         timeout or until new messages arrive on any of the queues, or returns
         None.
 
+        When `capabilities` is provided, jobs declaring `required_capabilities`
+        are only returned when every requirement is met by the given
+        capabilities. Ineligible jobs stay untouched in their queue (later
+        eligible jobs are not blocked by an unmatchable head) and the blocking
+        behavior matches an empty queue: a blocking call waits for work the
+        worker can actually do. All handover is performed by Redis so a job is
+        handed to at most one worker under concurrency.
+
         See the documentation of cls.lpop for the interpretation of timeout.
 
         Args:
@@ -1770,7 +1807,10 @@ class Queue:
             connection (Optional[Redis], optional): Redis Connection. Defaults to None.
             job_class (Optional[Type[Job]], optional): The job class. Defaults to None.
             serializer (Optional[Union[Serializer, str]], optional): Serializer to use. Defaults to None.
-            death_penalty_class (Optional[Type[BaseDeathPenalty]], optional): The death penalty class. Defaults to None.
+            death_penalty_class (Optional[Type[BaseDeathPenalty]], optional): The death penalty class.
+                Defaults to None.
+            capabilities (Optional[Sequence[str]], optional): Capabilities advertised by the worker.
+                Defaults to None, which keeps the legacy behavior of taking the head job.
 
         Raises:
             e: Any exception
@@ -1779,8 +1819,54 @@ class Queue:
             job, queue (Tuple[Job, Queue]): A tuple of Job, Queue
         """
         queue_keys = [queue.key for queue in queues]
+        job_cls: type[Job] = backend_class(cls, 'job_class', override=job_class)
+        use_intermediate_queue = len(queue_keys) == 1 and get_version(connection) >= (6, 2, 0)
+
         while True:
-            if len(queue_keys) == 1 and get_version(connection) >= (6, 2, 0):
+            if capabilities is not None:
+                intermediate_key = (
+                    IntermediateQueue.get_intermediate_queue_key(queue_keys[0]) if use_intermediate_queue else None
+                )
+                result = dequeue_eligible_job(
+                    connection,
+                    queue_keys,
+                    intermediate_key,
+                    job_cls.redis_job_namespace_prefix,
+                    tuple(capabilities),
+                )
+                if result is None:
+                    if timeout is None:
+                        return None
+                    # Nothing eligible right now. Block like an empty queue, but bound
+                    # each wait so ineligible head jobs are re-checked periodically and
+                    # eligible later jobs keep moving. A blocking pop that returns an
+                    # ineligible job is undone atomically (including the intermediate
+                    # queue move) before the eligibility scan is retried.
+                    deadline = time.monotonic() + timeout
+                    while result is None:
+                        wait = math.ceil(min(CAPABILITY_DEQUEUE_POLL_INTERVAL, max(0, deadline - time.monotonic())))
+                        if wait <= 0:
+                            raise DequeueTimeout(timeout, queue_keys)
+                        try:
+                            if use_intermediate_queue:
+                                popped_result = cls.lmove(connection, queue_keys[0], wait)
+                            else:
+                                popped_result = cls.lpop(queue_keys, wait, connection=connection)
+                        except DequeueTimeout:
+                            if time.monotonic() >= deadline:
+                                raise
+                            continue
+                        popped_queue_key, popped_job_id = map(as_text, popped_result)
+                        result = restore_and_dequeue_eligible_job(
+                            connection,
+                            popped_queue_key,
+                            popped_job_id,
+                            intermediate_key,
+                            queue_keys,
+                            job_cls.redis_job_namespace_prefix,
+                            tuple(capabilities),
+                        )
+            elif len(queue_keys) == 1 and get_version(connection) >= (6, 2, 0):
                 result = cls.lmove(connection, queue_keys[0], timeout)
             else:
                 result = cls.lpop(queue_keys, timeout, connection=connection)

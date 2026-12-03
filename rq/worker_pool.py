@@ -6,7 +6,7 @@ import logging
 import os
 import signal
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from enum import Enum
 from multiprocessing import Process, get_context
 from multiprocessing.process import BaseProcess
@@ -57,6 +57,7 @@ class WorkerPool:
         job_class: type[Job] = Job,
         queue_class: type[Queue] = Queue,
         exception_handlers=None,
+        capabilities: Sequence[str] | None = None,
         *args,
         **kwargs,
     ):
@@ -74,6 +75,7 @@ class WorkerPool:
         self.job_class: type[Job] = job_class
         self.queue_class: type[Queue] = queue_class
         self.exception_handlers = exception_handlers
+        self.capabilities: tuple[str, ...] = tuple(capabilities) if capabilities else ()
 
         # A dictionary of WorkerData keyed by worker name
         self.worker_dict: dict[str, WorkerData] = {}
@@ -179,6 +181,7 @@ class WorkerPool:
                 'queue_class': self.queue_class,
                 'serializer': self.serializer,
                 'exception_handlers': self.exception_handlers,
+                'capabilities': self.capabilities,
             },
             name=f'Worker {name} (WorkerPool {self.name})',
         )
@@ -271,6 +274,7 @@ def run_worker(
     burst: bool = True,
     logging_level: str = 'INFO',
     _sleep: int = 0,
+    capabilities: Sequence[str] | None = None,
 ):
     connection = connection_class(
         connection_pool=ConnectionPool(connection_class=connection_pool_class, **connection_pool_kwargs)
@@ -286,6 +290,7 @@ def run_worker(
         job_class=job_class,
         queue_class=queue_class,
         exception_handlers=exception_handlers,
+        capabilities=capabilities or None,
     )
     worker.log.info('Starting worker started with PID %s', os.getpid())
     time.sleep(_sleep)

@@ -59,6 +59,12 @@ from rq.worker_pool import WorkerPool
 @click.option(
     '--dequeue-strategy', '-ds', default='default', help='Sets a custom stratey to dequeue from multiple queues'
 )
+@click.option(
+    '--capability',
+    'capabilities',
+    multiple=True,
+    help='Capability advertised by this worker. Repeat to declare multiple capabilities.',
+)
 @click.argument('queues', nargs=-1)
 @pass_cli_config
 def worker(
@@ -84,6 +90,7 @@ def worker(
     date_format,
     serializer,
     dequeue_strategy,
+    capabilities,
     **options,
 ):
     """Starts an RQ worker."""
@@ -145,6 +152,7 @@ def worker(
             disable_default_exception_handler=disable_default_exception_handler,
             log_job_description=not disable_job_desc_logging,
             serializer=serializer,
+            capabilities=capabilities or None,
         )
 
         # if --verbose or --quiet, use the appropriate logging level
@@ -182,6 +190,12 @@ def worker(
 @click.option('--date-format', type=str, default=DEFAULT_LOGGING_DATE_FORMAT, help='Set the date format of the logs')
 @click.argument('queues', nargs=-1)
 @click.option('--num-workers', '-n', type=int, default=1, help='Number of workers to start')
+@click.option(
+    '--capability',
+    'capabilities',
+    multiple=True,
+    help='Capability advertised by the workers. Repeat to declare multiple capabilities.',
+)
 @pass_cli_config
 def worker_pool(
     cli_config,
@@ -195,6 +209,7 @@ def worker_pool(
     log_format,
     date_format,
     num_workers,
+    capabilities,
     **options,
 ):
     """Starts a RQ worker pool"""
@@ -229,5 +244,6 @@ def worker_pool(
         job_class=cli_config.job_class,
         queue_class=cli_config.queue_class,
         exception_handlers=exception_handlers or None,
+        capabilities=capabilities or None,
     )
     pool.start(burst=burst, logging_level=logging_level)

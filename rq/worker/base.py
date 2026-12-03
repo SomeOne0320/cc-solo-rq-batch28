@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import math
 import os
@@ -149,6 +150,7 @@ class BaseWorker:
         prepare_for_work: bool = True,
         serializer: Serializer | str | None = None,
         work_horse_killed_handler: Callable[[Job, int, int, struct_rusage], None] | None = None,
+        capabilities: Sequence[str] | None = None,
     ):  # noqa
         self.default_result_ttl = default_result_ttl
 
@@ -208,6 +210,10 @@ class BaseWorker:
         self.queues: list[Queue] = queues
         self.validate_queues()
         self._ordered_queues = self.queues[:]
+        # Capabilities advertised by this worker instance. A job whose
+        # `required_capabilities` are not all covered here is skipped during
+        # dequeue and left in its queue for a worker that can handle it.
+        self.capabilities: frozenset[str] = frozenset(capabilities) if capabilities else frozenset()
         self._exc_handlers: list[Callable] = []
         self._work_horse_killed_handler = work_horse_killed_handler
         self._shutdown_requested_date: datetime | None = None
@@ -418,6 +424,11 @@ class BaseWorker:
                 )
                 for queue in data['queues'].split(',')
             ]
+
+        if data.get('capabilities'):
+            self.capabilities = frozenset(json.loads(data['capabilities']))
+        else:
+            self.capabilities = frozenset()
 
     @property
     def should_run_maintenance_tasks(self):
@@ -954,6 +965,7 @@ class BaseWorker:
             'ip_address': self.ip_address,
             'version': self.version,
             'python_version': self.python_version,
+            'capabilities': json.dumps(sorted(self.capabilities)),
         }
 
     def register_birth(self):
@@ -1182,6 +1194,7 @@ class BaseWorker:
                     job_class=self.job_class,
                     serializer=self.serializer,
                     death_penalty_class=self.death_penalty_class,
+                    capabilities=tuple(self.capabilities),
                 )
                 if result is not None:
                     job, queue = result

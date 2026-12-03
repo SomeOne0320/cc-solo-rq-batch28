@@ -272,3 +272,218 @@ def release_lock(connection, lock_key: str, owner_token: str) -> bool:
     """
     script = connection.register_script(RELEASE_LOCK_SCRIPT)
     return bool(script(keys=[lock_key], args=[owner_token]))
+
+
+# A job is eligible when it declares no required capabilities or when every
+# capability it requires is advertised by the worker. The stored value is a
+# JSON encoded list (see Job.to_dict); parsing the bare quoted strings here
+# avoids depending on the server's cjson build and on JSON escaping details.
+_CAPABILITY_MATCH_LUA = """
+local function job_is_eligible(job_prefix, job_id, worker_capabilities)
+    local raw = redis.call('HGET', job_prefix .. job_id, 'required_capabilities')
+    if not raw or raw == false or raw == '' then
+        return true
+    end
+    -- raw looks like ["printer","pdf"]; split on double quotes to get the entries
+    local required = {}
+    for token in string.gmatch(raw, '"([^"]*)"') do
+        required[token] = true
+    end
+    for capability, _ in pairs(required) do
+        local found = false
+        for i = 1, #worker_capabilities do
+            if worker_capabilities[i] == capability then
+                found = true
+                break
+            end
+        end
+        if not found then
+            return false
+        end
+    end
+    return true
+end
+"""
+
+# Non-blocking dequeue of the first eligible job.
+# KEYS = queue keys, followed by the intermediate queue key for single-queue
+#        setups (eligible jobs are moved there like the existing LMOVE path).
+# ARGV[1] = "1" when the last KEY is the intermediate queue key, "0" otherwise
+# ARGV[2] = job hash key prefix (e.g. "rq:job:")
+# ARGV[3..] = capabilities advertised by the worker
+# Returns {queue_key, job_id} or false when nothing eligible is available.
+DEQUEUE_CAPABILITIES_SCRIPT = (
+    _CAPABILITY_MATCH_LUA
+    + """
+local has_intermediate = ARGV[1] == '1'
+local job_prefix = ARGV[2]
+local worker_capabilities = {}
+for i = 3, #ARGV do
+    worker_capabilities[i - 2] = ARGV[i]
+end
+
+local intermediate_key = false
+local num_queues = #KEYS
+if has_intermediate then
+    intermediate_key = KEYS[#KEYS]
+    num_queues = #KEYS - 1
+end
+
+for q = 1, num_queues do
+    local queue_key = KEYS[q]
+    -- Fast path: an eligible head is popped in O(1), like LPOP/LMOVE.
+    local head = redis.call('LINDEX', queue_key, 0)
+    if head and job_is_eligible(job_prefix, head, worker_capabilities) then
+        redis.call('LPOP', queue_key)
+        if intermediate_key then
+            redis.call('RPUSH', intermediate_key, head)
+        end
+        return {queue_key, head}
+    end
+    -- Slow path: scan past ineligible head jobs; they stay exactly where they are.
+    if head then
+        local entries = redis.call('LRANGE', queue_key, 0, -1)
+        for index, job_id in ipairs(entries) do
+            if job_is_eligible(job_prefix, job_id, worker_capabilities) then
+                redis.call('LREM', queue_key, 1, job_id)
+                if intermediate_key then
+                    redis.call('RPUSH', intermediate_key, job_id)
+                end
+                return {queue_key, job_id}
+            end
+        end
+    end
+end
+return false
+"""
+)
+
+# Restore a blocking pop that turned out to be ineligible, undoing the
+# intermediate-queue move when BLMOVE was used, then atomically take the
+# first eligible job across all queues.
+# KEYS[1] = queue key the blocking pop returned
+# KEYS[2] = job id popped by BLPOP/BLMOVE (still missing from the queue)
+# KEYS[3] = intermediate queue key (empty string when BLPOP was used)
+# KEYS[4..] = all queue keys to scan (includes the popped queue)
+# ARGV[1] = job hash key prefix
+# ARGV[2..] = capabilities advertised by the worker
+# Returns {queue_key, job_id} or false; on false the popped job is back at the
+# head of its queue (and removed from the intermediate queue) and every queue
+# only contains ineligible jobs.
+RESTORE_AND_DEQUEUE_CAPABILITIES_SCRIPT = (
+    _CAPABILITY_MATCH_LUA
+    + """
+local job_prefix = ARGV[1]
+local popped_queue = KEYS[1]
+local popped_job = KEYS[2]
+local intermediate_key = KEYS[3]
+local worker_capabilities = {}
+for i = 2, #ARGV do
+    worker_capabilities[i - 1] = ARGV[i]
+end
+
+-- Undo the blocking pop: restore the head and drop the intermediate copy.
+redis.call('LPUSH', popped_queue, popped_job)
+if intermediate_key ~= '' then
+    redis.call('LREM', intermediate_key, 1, popped_job)
+end
+
+for q = 4, #KEYS do
+    local queue_key = KEYS[q]
+    local head = redis.call('LINDEX', queue_key, 0)
+    if head and job_is_eligible(job_prefix, head, worker_capabilities) then
+        redis.call('LPOP', queue_key)
+        return {queue_key, head}
+    end
+    if head then
+        local entries = redis.call('LRANGE', queue_key, 0, -1)
+        for index, job_id in ipairs(entries) do
+            if job_is_eligible(job_prefix, job_id, worker_capabilities) then
+                redis.call('LREM', queue_key, 1, job_id)
+                return {queue_key, job_id}
+            end
+        end
+    end
+end
+return false
+"""
+)
+
+_registered_dequeue_scripts: dict[Any, Any] = {}
+
+
+def _get_dequeue_scripts(connection):
+    """Get or create the registered capability dequeue scripts for a connection."""
+    if connection not in _registered_dequeue_scripts:
+        _registered_dequeue_scripts[connection] = (
+            connection.register_script(DEQUEUE_CAPABILITIES_SCRIPT),
+            connection.register_script(RESTORE_AND_DEQUEUE_CAPABILITIES_SCRIPT),
+        )
+    return _registered_dequeue_scripts[connection]
+
+
+def dequeue_eligible_job(connection, queue_keys, intermediate_queue_key, job_key_prefix, capabilities):
+    """Non-blocking pop of the first job whose required capabilities are met.
+
+    Jobs without requirements are always eligible. Ineligible jobs are never
+    removed from their queue, so later eligible jobs are not blocked by an
+    unmatchable head. The whole selection runs in one atomic Lua script.
+
+    Args:
+        connection: Redis connection
+        queue_keys (Sequence[str]): Queue keys to scan in order
+        intermediate_queue_key (Optional[str]): Intermediate queue key used when
+            a single queue is given (Redis >= 6.2 LMOVE semantics); None otherwise
+        job_key_prefix (str): Prefix of job hash keys (e.g. "rq:job:")
+        capabilities (Sequence[str]): Capabilities advertised by the worker
+
+    Returns:
+        Optional[Tuple[str, str]]: (queue_key, job_id) or None when nothing eligible
+    """
+    dequeue_script, _ = _get_dequeue_scripts(connection)
+    keys = list(queue_keys)
+    has_intermediate = intermediate_queue_key is not None
+    if has_intermediate:
+        keys = [*keys, intermediate_queue_key]
+    result = dequeue_script(
+        keys=keys,
+        args=['1' if has_intermediate else '0', job_key_prefix, *capabilities],
+    )
+    if not result:
+        return None
+    queue_key, job_id = result
+    return queue_key, job_id
+
+
+def restore_and_dequeue_eligible_job(
+    connection, popped_queue_key, popped_job_id, intermediate_queue_key, queue_keys, job_key_prefix, capabilities
+):
+    """Restore an ineligible blocking pop and atomically take an eligible job.
+
+    The blocking command (BLPOP/BLMOVE) already removed `popped_job_id` from
+    `popped_queue_key` (BLMOVE additionally put it in the intermediate queue);
+    this script puts it back at the head, removes the intermediate copy and
+    then performs the same eligibility scan as `dequeue_eligible_job`.
+
+    Args:
+        connection: Redis connection
+        popped_queue_key (str): Queue key the blocking pop returned
+        popped_job_id (str): Job id returned by the blocking pop
+        intermediate_queue_key (Optional[str]): Intermediate queue key used by
+            BLMOVE; None for the BLPOP path
+        queue_keys (Sequence[str]): All queue keys to scan (includes popped queue)
+        job_key_prefix (str): Prefix of job hash keys (e.g. "rq:job:")
+        capabilities (Sequence[str]): Capabilities advertised by the worker
+
+    Returns:
+        Optional[Tuple[str, str]]: (queue_key, job_id) or None when nothing eligible
+    """
+    _, restore_script = _get_dequeue_scripts(connection)
+    result = restore_script(
+        keys=[popped_queue_key, popped_job_id, intermediate_queue_key or '', *queue_keys],
+        args=[job_key_prefix, *capabilities],
+    )
+    if not result:
+        return None
+    queue_key, job_id = result
+    return queue_key, job_id

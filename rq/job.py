@@ -240,6 +240,10 @@ class Job:
         self.rate_limit_key: str | None = None
         self.rate_limit_concurrency: int | None = None
 
+        # Capabilities that must all be advertised by a worker for it to pick up this job.
+        # None means the job has no requirements and can run on any worker.
+        self.required_capabilities: list[str] | None = None
+
         self._cached_result: Result | None = None
         self.log = logger
 
@@ -268,6 +272,7 @@ class Job:
         on_failure: Callback | Callable[..., Any] | None = None,  # Callable is deprecated
         on_stopped: Callback | Callable[..., Any] | None = None,  # Callable is deprecated
         webhooks: Sequence[Webhook] | None = None,
+        required_capabilities: Sequence[str] | None = None,
     ) -> Job:
         """Creates a new Job instance for the given function, arguments, and
         keyword arguments.
@@ -309,6 +314,8 @@ class Job:
             webhooks (Optional[Sequence[Webhook]], optional): Webhooks to send when the job reaches a matching
                 terminal state (`finished` or `failed`). Defaults to None.
             group_id (Optional[str], optional): A group ID that the job is being added to. Defaults to None.
+            required_capabilities (Optional[Sequence[str]], optional): Capabilities a worker must advertise to
+                dequeue this job. Every listed capability is required. Defaults to None (no requirements).
 
         Raises:
             TypeError: If `args` is not a tuple/list
@@ -382,6 +389,8 @@ class Job:
         job.timeout = parse_timeout(timeout)
         job.meta = meta or {}
         job.group_id = group_id
+        if required_capabilities is not None:
+            job.required_capabilities = list(required_capabilities)
 
         if retry is not None:
             job.retries_left = retry.max
@@ -1064,6 +1073,11 @@ class Job:
         self.rate_limit_key = as_text(obj['rate_limit_key']) if obj.get('rate_limit_key') else None
         self.rate_limit_concurrency = int(obj['rate_limit_concurrency']) if obj.get('rate_limit_concurrency') else None
 
+        if obj.get('required_capabilities'):
+            self.required_capabilities = json.loads(obj['required_capabilities'].decode())
+        else:
+            self.required_capabilities = None
+
         raw_exc_info = obj.get('exc_info')
         if raw_exc_info:
             try:
@@ -1135,6 +1149,9 @@ class Job:
             obj['rate_limit_key'] = self.rate_limit_key
         if self.rate_limit_concurrency:
             obj['rate_limit_concurrency'] = self.rate_limit_concurrency
+
+        if self.required_capabilities:
+            obj['required_capabilities'] = json.dumps(self.required_capabilities)
 
         if self._result is not None and include_result:
             try:

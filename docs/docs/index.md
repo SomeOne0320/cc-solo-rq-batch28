@@ -226,6 +226,39 @@ job = queue.enqueue_in(timedelta(minutes=30), my_task, job_id='scheduled-task', 
 **Limitations:**
 - `unique=True` is not supported with job dependencies (`depends_on`).
 
+### Required Job Capabilities
+_New in version 3.1._
+
+Pass `required_capabilities` when enqueueing to declare what a worker must be
+able to do in order to pick up the job. Every listed capability is required:
+
+```python
+from rq import Queue
+from redis import Redis
+
+queue = Queue(connection=Redis())
+
+# Only a worker advertising "printer" may dequeue this job.
+queue.enqueue(print_invoice, invoice_id, required_capabilities=['printer'])
+
+# The worker must advertise both capabilities.
+queue.enqueue(render_report, report_id, required_capabilities=['printer', 'pdf'])
+
+# Jobs without required_capabilities run on any worker, as usual.
+queue.enqueue(send_summary_email, report_id)
+```
+
+A worker that doesn't meet a job's requirements never takes it — the job stays
+in the same queue, with its original ID, position and `queued` status, until a
+capable worker arrives. Eligible jobs behind it are still dequeued in their
+normal order, so one specialized job can't stall an entire queue. When no
+eligible job is available, the worker simply waits following the normal
+empty-queue rules. All handover is performed atomically by Redis, so under
+concurrency each job is handed to exactly one worker.
+
+Workers advertise their capabilities with the `capabilities` argument or the
+`--capability` CLI flag, see [Worker Capabilities](workers.md#worker-capabilities).
+
 ### Concurrency Rate Limits
 _New in version 3.0._
 

@@ -78,6 +78,36 @@ _New in version 1.14.0._
 * `--maintenance-interval`: defaults to 600 seconds. Runs maintenance tasks every X seconds.
 
 
+### Worker Capabilities
+
+Workers can advertise the capabilities they provide, and jobs can require one
+or more capabilities in order to be dequeued. This lets plain jobs and jobs
+that need specific hardware or software (for example a printer, a GPU or a
+specialized encoder) share the same queue: workers that don't satisfy a job's
+requirements simply skip it, leaving it untouched at its original position in
+the queue until a capable worker comes along. Ineligible head jobs never block
+eligible jobs behind them.
+
+Start a worker with one or more capabilities from the command line:
+
+```console
+$ rq worker --capability printer --capability pdf default
+```
+
+or when creating a worker in Python (`Worker` and `SimpleWorker` both accept
+this):
+
+```python
+from rq import Worker
+
+worker = Worker(['default'], connection=redis, capabilities=['printer', 'pdf'])
+```
+
+Workers without capabilities, and jobs without requirements, keep behaving
+exactly as before. See [Required Job Capabilities](#required-job-capabilities)
+for the enqueueing side.
+
+
 ## Inside the Worker
 
 ### The Worker Lifecycle

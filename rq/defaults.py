@@ -139,3 +139,8 @@ UNSERIALIZABLE_RETURN_VALUE_PAYLOAD = 'Unserializable return value'
 """ The value that we store in the job's _result property or in the Result's return_value
 in case the return value of the actual job is not serializable
 """
+
+
+CAPABILITY_DEQUEUE_POLL_INTERVAL = 1
+""" How long (seconds) a capability-aware worker blocks on the queue before re-checking
+whether a job it can handle appeared behind ineligible head jobs."""
